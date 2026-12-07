@@ -1511,6 +1511,17 @@ def build_from_source(src: str, go_path: str, frontend: bool, tag: str):
         # toolchain not available") can never succeed on device.
         # Always use the installed toolchain there.
         env["GOTOOLCHAIN"] = "local"
+    # Pin GOROOT to the selected toolchain's own tree. A stray GOROOT
+    # inherited from the environment (e.g. a distro Go 1.22 package
+    # exporting its own root) silently redirects a newer toolchain to
+    # the old tree's standard library: the version gate passes, then
+    # the compile fails on every package newer than the old tree
+    # (iter, crypto/hkdf, ...). Observed on device, 2026-12-08.
+    _resolved_go = shutil.which(go_path) if not os.path.isabs(go_path) \
+        else go_path
+    if _resolved_go:
+        env["GOROOT"] = os.path.dirname(os.path.dirname(
+            os.path.realpath(_resolved_go)))
     try:
         r = subprocess.run([go_path, "build", "-trimpath", "-ldflags", ldflags,
                             "-o", out_path, "."], cwd=src, env=env)
