@@ -23,6 +23,7 @@ AdGuard Home を脱獄 iOS 向けの .deb パッケージに組み上げる、�
 - Python 3.9 以降 (追加モジュール不要)
 - ソースビルド時: Go、Node.js / npm、git
 - ネットワーク接続 (上流のタグ確認・リリース取得・npm ci 用)
+- 脱獄 iOS 端末上でビルダーを動かす場合は、修正版の Node.js パッケージを使ってください。本家の nodejs-ios は起動スクリプトが zsh で V8 フラグを1つの引数として渡してしまい、node が起動しません: [nodejs-ios-fix](https://github.com/CrossDarkrix/nodejs-ios-fix/releases/tag/0.0.1)
 
 ## 使い方
 

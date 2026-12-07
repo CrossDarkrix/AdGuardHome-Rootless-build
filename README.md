@@ -23,6 +23,7 @@ It can package the official binary or build from source with Go.
 - Python 3.9 or later (no extra modules)
 - For source builds: Go, Node.js / npm, git
 - Network access (upstream tag checks, release downloads, npm ci)
+- To run the builder on a jailbroken iOS device itself, use the fixed Node.js package: the original nodejs-ios launcher script passes its V8 flags to node as a single argument under zsh, so node fails to start. [nodejs-ios-fix](https://github.com/CrossDarkrix/nodejs-ios-fix/releases/tag/0.0.1)
 
 ## Usage
 
