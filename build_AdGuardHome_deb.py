@@ -1046,6 +1046,105 @@ def ensure_patch(src: str, patch_path: str) -> bool:
     print("applied iOS patch: " + patch_path, file=sys.stderr)
     return True
 
+def _node_platform() -> str:
+    """What the node on PATH reports as process.platform ('' if node
+    cannot be run). Used to detect an iOS host: a node built for
+    jailbroken iOS reports 'ios', which the frontend toolchain does
+    not know."""
+    try:
+        r = subprocess.run(["node", "-p", "process.platform"],
+                           capture_output=True, text=True, timeout=15)
+        return r.stdout.strip()
+    except Exception:
+        return ""
+
+
+def _patch_node_modules_binaries(root: str) -> int:
+    """Retarget every thin arm64 Mach-O under a node_modules tree to
+    iOS (same patch_macho + resign_adhoc treatment as the AGH binary
+    itself). After a platform-spoofed npm ci, the tree holds darwin
+    builds of the native pieces (esbuild's Go binary, rollup's .node,
+    ...); they only run on iOS once their platform byte and framework
+    paths are rewritten. Returns how many files were changed."""
+    changed = 0
+    for dirpath, _dirs, files in os.walk(root):
+        for name in files:
+            path = os.path.join(dirpath, name)
+            if os.path.islink(path):
+                continue
+            try:
+                with open(path, "rb") as f:
+                    head = f.read(8)
+                if len(head) < 8:
+                    continue
+                magic, cputype = struct.unpack("<II", head)
+                if magic != 0xFEEDFACF or cputype != 0x0100000C:
+                    continue
+                with open(path, "rb") as f:
+                    data = f.read()
+                patched = resign_adhoc(patch_macho(data))
+                if patched != data:
+                    mode = os.stat(path).st_mode
+                    with open(path, "wb") as f:
+                        f.write(patched)
+                    os.chmod(path, mode)
+                    changed += 1
+            except OSError:
+                continue
+    return changed
+
+
+def build_frontend(src: str) -> bool:
+    """npm ci + build-prod for client_v2. On a normal host this is the
+    plain upstream flow. On iOS (node reports platform 'ios') three
+    adaptations are needed, because the frontend's native dependencies
+    only ship per-platform binaries for desktop OSes:
+      1. node is told process.platform is 'darwin' (a --require spoof
+         injected through NODE_OPTIONS, inherited by every child
+         process), so npm, esbuild and rollup all select the
+         darwin-arm64 pieces;
+      2. npm ci runs with --ignore-scripts, because esbuild's install
+         script validates its binary by executing it -- before it is
+         patched for iOS, that execution cannot succeed;
+      3. after the install, every darwin Mach-O in node_modules is
+         retargeted to iOS with the same patcher the AGH binary gets.
+    """
+    prefix = ["npm", "--prefix", "client_v2"]
+    if _node_platform() != "ios":
+        for cmd in (prefix + ["--quiet", "--no-progress", "ci"],
+                    prefix + ["run", "build-prod"]):
+            if subprocess.run(cmd, cwd=src).returncode != 0:
+                return False
+        return True
+    spoof = os.path.join(tempfile.gettempdir(), "agh-spoof-darwin.js")
+    with open(spoof, "w") as f:
+        f.write("Object.defineProperty(process, 'platform', "
+                "{ value: 'darwin' });\n"
+                "try { const os = require('os'); "
+                "os.platform = () => 'darwin'; } catch (e) {}\n")
+    env = dict(os.environ)
+    env["NODE_OPTIONS"] = (env.get("NODE_OPTIONS", "")
+                           + " --require " + spoof).strip()
+    try:
+        if subprocess.run(prefix + ["--quiet", "--no-progress", "ci",
+                                    "--ignore-scripts"],
+                          cwd=src, env=env).returncode != 0:
+            return False
+        n = _patch_node_modules_binaries(
+            os.path.join(src, "client_v2", "node_modules"))
+        print(f"iOS host: retargeted {n} native binary(ies) in "
+              "node_modules", file=sys.stderr)
+        if subprocess.run(prefix + ["run", "build-prod"],
+                          cwd=src, env=env).returncode != 0:
+            return False
+    finally:
+        try:
+            os.remove(spoof)
+        except OSError:
+            pass
+    return True
+
+
 def build_from_source(src: str, go_path: str, frontend: bool, tag: str):
     """Build the darwin/arm64 binary from an AdGuardHome source tree,
     following the recipe the shipped package was built with: npm
@@ -1055,11 +1154,8 @@ def build_from_source(src: str, go_path: str, frontend: bool, tag: str):
     Returns the binary bytes, or None on failure."""
     install_html = os.path.join(src, "build", "static", "install.html")
     if frontend or not os.path.exists(install_html):
-        for cmd in (["npm", "--prefix", "client_v2", "--quiet",
-                     "--no-progress", "ci"],
-                    ["npm", "--prefix", "client_v2", "run", "build-prod"]):
-            if subprocess.run(cmd, cwd=src).returncode != 0:
-                return None
+        if not build_frontend(src):
+            return None
     committime = ""
     try:
         r = subprocess.run(["git", "-C", src, "log", "-1", "--pretty=%ct"],
