@@ -1242,6 +1242,44 @@ def _patch_node_modules_binaries(root: str) -> int:
     return changed
 
 
+def _run_build_prod(src: str, env) -> bool:
+    """Execute client_v2's build-prod script on an iOS host, without
+    going through `npm run`: npm's own spawn chain (npm -> sh ->
+    cross-env -> webpack) dies silently on iOS before webpack prints
+    anything, while the same steps run fine from a shell. The script
+    text is honored: leading `cross-env` KEY=VAL assignments become
+    environment variables, and a `webpack ...` command is invoked as
+    `node node_modules/webpack/bin/webpack.js ...` -- the exact form
+    verified to complete on device. Anything else falls back to
+    running the script text through sh, as npm would."""
+    cv2 = os.path.join(src, "client_v2")
+    script = ""
+    try:
+        with open(os.path.join(cv2, "package.json")) as f:
+            script = json.load(f).get("scripts", {}).get("build-prod", "")
+    except Exception:
+        pass
+    tokens = shlex.split(script) if script else []
+    extra_env = {}
+    if tokens and tokens[0] == "cross-env":
+        tokens = tokens[1:]
+        while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
+            key, val = tokens.pop(0).split("=", 1)
+            extra_env[key] = val
+    if tokens and tokens[0] == "webpack":
+        target = os.path.join(cv2, "node_modules", "webpack", "bin",
+                              "webpack.js")
+        if os.path.exists(target):
+            run_env = dict(env)
+            run_env.update(extra_env)
+            return subprocess.run(["node", target] + tokens[1:],
+                                  cwd=cv2, env=run_env).returncode == 0
+    if script:
+        return subprocess.run(["sh", "-c", script],
+                              cwd=cv2, env=env).returncode == 0
+    return False
+
+
 def build_frontend(src: str) -> bool:
     """npm ci + build-prod for client_v2. On a normal host this is the
     plain upstream flow. On iOS (node reports platform 'ios') three
@@ -1266,7 +1304,9 @@ def build_frontend(src: str) -> bool:
          withResolvers); and
       6. it caps the parallelism the toolchain can see at 1, because
          parallel minify workers each make V8 reserve a CodeRange
-         and iOS refuses the pile-up (fatal OOM, exit 133).
+         and iOS refuses the pile-up (fatal OOM, exit 133); and
+      7. build-prod is executed without `npm run` (see
+         _run_build_prod): npm's spawn chain dies silently on iOS.
     """
     prefix = ["npm", "--prefix", "client_v2"]
     if _node_platform() != "ios":
@@ -1292,8 +1332,7 @@ def build_frontend(src: str) -> bool:
         os.path.join(src, "client_v2", "node_modules"))
     print(f"iOS host: retargeted {n} native binary(ies) in "
           "node_modules", file=sys.stderr)
-    if subprocess.run(prefix + ["run", "build-prod"],
-                      cwd=src, env=env).returncode != 0:
+    if not _run_build_prod(src, env):
         return False
     return True
 
