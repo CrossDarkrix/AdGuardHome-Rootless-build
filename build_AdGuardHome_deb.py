@@ -5,8 +5,10 @@ Checks the latest upstream AdGuardHome release; when a new tag appears,
 downloads the official darwin/arm64 build, retargets it to iOS and
 assembles the rootless .deb. Everything the package needs is generated
 here in code -- the Mach-O patch (formerly patch_macho.py), the
-LaunchDaemon plist (plistlib; it points straight at the
-binary -- launchd on some jailbreaks cannot spawn wrapper scripts),
+LaunchDaemon plist (plistlib; it starts a small Python
+supervisor that spawns the binary through zsh -- a direct spawn
+lands in the 6 MB daemon jetsam band and is killed within a
+minute, see make_supervisor),
 the maintainer scripts and the control file -- and the .deb itself is written as a
 pure-Python ar archive, so neither dpkg-deb nor a template tree is
 required, and the package icon is embedded below as base64:
@@ -720,12 +722,58 @@ killall -9 AdGuardHome
 echo AdGuardHome daemon stopped.
 """
 
+def make_supervisor(prefix: str, daemon_args) -> str:
+    """The launchd-facing entry point shipped in the package.
+
+    A Go daemon spawned directly by launchd lands in the daemon
+    jetsam band, whose per-process limit in Dopamine's user domain
+    is 6 MB -- AdGuard Home was killed about once a minute
+    (JETSAM_REASON_MEMORY_PERPROCESSLIMIT, launchctl runs climbing).
+    Spawning it through a shell from this small supervisor escapes
+    that band (verified on device: runs = 1, never exited).
+
+    The command is passed as one pre-quoted string on purpose: with
+    shell=True and a list, Python hands only the first element to
+    the shell as the command and the rest become the shell's
+    positional parameters, silently dropping the daemon's flags
+    (also verified on device)."""
+    binary = prefix + "/opt/ADG/bin/AdGuardHome"
+    cmd = shlex.join([binary] + list(daemon_args))
+    zsh = prefix + "/bin/zsh"
+    return f"""#!{prefix}/usr/bin/python3
+# Launch AdGuard Home through zsh: a direct launchd spawn lands in
+# the 6 MB daemon jetsam band and is killed within a minute, while
+# the shell-mediated spawn is not (see make_supervisor in the
+# builder that generated this file).
+import os
+import signal
+import subprocess
+import sys
+
+proc = subprocess.Popen({cmd!r}, shell=True, executable={zsh!r})
+
+
+def _forward(signum, frame):
+    try:
+        os.killpg(os.getpgid(proc.pid), signum)
+    except Exception:
+        pass
+
+
+signal.signal(signal.SIGTERM, _forward)
+signal.signal(signal.SIGINT, _forward)
+sys.exit(proc.wait())
+"""
+
+
 def make_plist(prefix: str, pkg_id: str, daemon_args) -> dict:
     workdir = prefix + "/var/mobile/agh"
     return {
         "Label": pkg_id,
-        "ProgramArguments": [prefix + "/opt/ADG/bin/AdGuardHome"]
-                            + list(daemon_args),
+        # Via the Python supervisor, not the binary directly: see
+        # make_supervisor for the jetsam band this escapes.
+        "ProgramArguments": [prefix + "/usr/bin/python3",
+                             prefix + "/opt/ADG/adguard_serv.py"],
         "RunAtLoad": True,
         "KeepAlive": True,
         "StandardOutPath": workdir + "/daemon.log",
@@ -760,6 +808,7 @@ Depiction: https://crossdarkrix.f5.si/guard.png
 Maintainer: CrossDarkrix <crossdark1111@boxfi.uk>
 Icon: file://{prefix}/opt/ADG/com.crossdarkrix.adguard.png
 Version: {version}
+Depends: python3, zsh
 """
 
 # ------------------------------------------------------------- mach-o patch --
@@ -887,6 +936,7 @@ def build_deb(binary: bytes, icon: bytes, version: str, *,
               daemon_args=("--no-check-update", "-w",
                            "/var/jb/var/mobile/agh")) -> bytes:
     plist = plistlib.dumps(make_plist(prefix, pkg_id, daemon_args))
+    supervisor = make_supervisor(prefix, daemon_args).encode()
     control, cfmt = _tar_auto([
         ("./control", make_control(prefix, arch, pkg_id, pkg_name,
                                    version).encode(),
@@ -913,6 +963,8 @@ def build_deb(binary: bytes, icon: bytes, version: str, *,
         (f".{prefix}/opt/ADG", None, 0o755, 501, 501, *m),
         (f".{prefix}/opt/ADG/bin", None, 0o755, 501, 501, *m),
         (f".{prefix}/opt/ADG/bin/AdGuardHome", binary, 0o755, 501, 501, *m),
+        (f".{prefix}/opt/ADG/adguard_serv.py", supervisor,
+         0o755, 501, 501, *m),
         (f".{prefix}/opt/ADG/com.crossdarkrix.adguard.png", icon,
          0o644, 501, 501, *m),
     ]
