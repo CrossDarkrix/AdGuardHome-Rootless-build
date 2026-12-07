@@ -1252,7 +1252,9 @@ def _run_build_prod(src: str, env) -> bool:
     `node node_modules/webpack/bin/webpack.js ...` -- the exact form
     verified to complete on device. Anything else falls back to
     running the script text through sh, as npm would."""
-    cv2 = os.path.join(src, "client_v2")
+    # node resolves a relative script path against its own cwd, so
+    # everything here must be absolute (`--src ADG_HOME` is relative).
+    cv2 = os.path.abspath(os.path.join(src, "client_v2"))
     script = ""
     try:
         with open(os.path.join(cv2, "package.json")) as f:
