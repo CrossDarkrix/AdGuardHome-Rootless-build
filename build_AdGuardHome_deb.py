@@ -988,7 +988,8 @@ def find_go(explicit: str) -> str:
     found = shutil.which("go")
     if found:
         return found
-    for cand in ("/usr/local/go/bin/go", "/opt/homebrew/bin/go", "~/go/bin/go", "/usr/local/bin/go"):
+    for cand in ("~/workspace/tools/go/bin/go", "/usr/local/go/bin/go",
+                 "/opt/homebrew/bin/go", "~/go/bin/go", "/usr/local/bin/go"):
         path = os.path.expanduser(cand)
         if os.path.exists(path):
             return path
@@ -1177,6 +1178,20 @@ try {
     return origExecFile.apply(this, reroute(Array.from(arguments)));
   };
 } catch (e) {}
+// Cap parallelism at 1: at the minify stage the build fans out into
+// parallel workers, and each worker makes V8 reserve a fresh
+// CodeRange. iOS refuses once a few of those reservations pile up
+// ("Fatal process OOM in Failed to reserve virtual memory for
+// CodeRange", exit 133). Serial is slow but finishes -- verified on
+// an iPhone 8 Plus.
+try {
+  const os = require('os');
+  const c = os.cpus();
+  if (Array.isArray(c) && c.length > 1) os.cpus = () => c.slice(0, 1);
+  if (typeof os.availableParallelism === 'function') {
+    os.availableParallelism = () => 1;
+  }
+} catch (e) {}
 """
 
 
@@ -1246,10 +1261,13 @@ def build_frontend(src: str) -> bool:
          node_modules/.bin shims through the node binary itself,
          because spawning a #!/usr/bin/env node script from a node
          process fails with ENOENT on iOS (it works from a shell);
-      5. and it polyfills the ES2023/2024 builtins the current
+      5. it polyfills the ES2023/2024 builtins the current
          dependencies use but Node 18's V8 lacks (Array.prototype.
          toSorted and friends, Object/Map.groupBy, Promise.
-         withResolvers).
+         withResolvers); and
+      6. it caps the parallelism the toolchain can see at 1, because
+         parallel minify workers each make V8 reserve a CodeRange
+         and iOS refuses the pile-up (fatal OOM, exit 133).
     """
     prefix = ["npm", "--prefix", "client_v2"]
     if _node_platform() != "ios":
@@ -1264,23 +1282,20 @@ def build_frontend(src: str) -> bool:
     env = dict(os.environ)
     env["NODE_OPTIONS"] = (env.get("NODE_OPTIONS", "")
                            + " --require " + spoof).strip()
-    try:
-        if subprocess.run(prefix + ["--quiet", "--no-progress", "ci",
-                                    "--ignore-scripts"],
-                          cwd=src, env=env).returncode != 0:
-            return False
-        n = _patch_node_modules_binaries(
-            os.path.join(src, "client_v2", "node_modules"))
-        print(f"iOS host: retargeted {n} native binary(ies) in "
-              "node_modules", file=sys.stderr)
-        if subprocess.run(prefix + ["run", "build-prod"],
-                          cwd=src, env=env).returncode != 0:
-            return False
-    finally:
-        try:
-            os.remove(spoof)
-        except OSError:
-            pass
+    # The spoof file is kept (not deleted) so a failed step can be
+    # reproduced by hand with the same NODE_OPTIONS.
+    print(f"iOS host: spoof file: {spoof}", file=sys.stderr)
+    if subprocess.run(prefix + ["--quiet", "--no-progress", "ci",
+                                "--ignore-scripts"],
+                      cwd=src, env=env).returncode != 0:
+        return False
+    n = _patch_node_modules_binaries(
+        os.path.join(src, "client_v2", "node_modules"))
+    print(f"iOS host: retargeted {n} native binary(ies) in "
+          "node_modules", file=sys.stderr)
+    if subprocess.run(prefix + ["run", "build-prod"],
+                      cwd=src, env=env).returncode != 0:
+        return False
     return True
 
 
