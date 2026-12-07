@@ -1194,6 +1194,17 @@ try {
 """
 
 
+_ios_host_cache = None
+
+
+def _host_is_ios() -> bool:
+    """True when running on a jailbroken iOS device (cached)."""
+    global _ios_host_cache
+    if _ios_host_cache is None:
+        _ios_host_cache = _node_platform() == "ios"
+    return _ios_host_cache
+
+
 def _node_platform() -> str:
     """What the node on PATH reports as process.platform ('' if node
     cannot be run). Used to detect an iOS host: a node built for
@@ -1339,6 +1350,127 @@ def build_frontend(src: str) -> bool:
     return True
 
 
+def _go_version_of(go_path: str):
+    """(major, minor, patch) of a go binary, or None if unusable."""
+    try:
+        r = subprocess.run([go_path, "version"], capture_output=True,
+                           text=True, timeout=30)
+    except Exception:
+        return None
+    m = re.search(r"go version go(\d+)\.(\d+)(?:\.(\d+))?", r.stdout or "")
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
+
+def _required_go_version(src: str):
+    """The Go version src/go.mod demands: (tuple, "X.Y.Z") or None.
+    A toolchain directive wins over the go directive."""
+    try:
+        with open(os.path.join(src, "go.mod")) as f:
+            text = f.read()
+    except Exception:
+        return None
+    m = re.search(r"^toolchain\s+go(\d+)\.(\d+)\.(\d+)", text, re.M)
+    if not m:
+        m = re.search(r"^go\s+(\d+)\.(\d+)(?:\.(\d+))?", text, re.M)
+    if not m:
+        return None
+    ver = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+    return ver, "%d.%d.%d" % ver
+
+
+def _ensure_ios_go(src: str, go_path: str):
+    """On an iOS host, make sure a usable Go toolchain exists.
+
+    The go command found on a jailbroken device is often too old for
+    the source tree's go.mod, and toolchain auto-download can never
+    fix that (no toolchain builds are published for ios/arm64). When
+    the selected toolchain is missing or too old, download the
+    official darwin/arm64 distribution of the required version,
+    retarget its binaries to iOS with the same Mach-O treatment the
+    app binary gets, and cache the tree at HERE/go-tc/go<X.Y.Z>/ so
+    a fresh environment costs one download, once. Returns the go
+    binary path to use, or None when provisioning failed."""
+    req = _required_go_version(src)
+    if req is None:
+        return go_path
+    req_ver, req_str = req
+    cur = _go_version_of(go_path)
+    if cur is not None and cur >= req_ver:
+        return go_path
+    cache = os.path.join(HERE, "go-tc", "go" + req_str)
+    cached_go = os.path.join(cache, "go", "bin", "go")
+    cached_ver = _go_version_of(cached_go)
+    if cached_ver is not None and cached_ver >= req_ver:
+        print(f"iOS host: using cached Go {req_str} toolchain",
+              file=sys.stderr)
+        return cached_go
+    url = f"https://go.dev/dl/go{req_str}.darwin-arm64.tar.gz"
+    print(f"iOS host: Go {req_str} required but "
+          f"{'none found' if cur is None else 'only %d.%d.%d present' % cur}; "
+          f"downloading {url}", file=sys.stderr)
+    staging = None
+    try:
+        blob = _fetch(url, timeout=900)
+        if len(blob) < 10_000_000:
+            raise ValueError("download too small (%d bytes)" % len(blob))
+        staging = tempfile.mkdtemp(prefix="agh-gotc-", dir=HERE)
+        tar_path = os.path.join(staging, "go.tar.gz")
+        with open(tar_path, "wb") as f:
+            f.write(blob)
+        with tarfile.open(tar_path) as tf:
+            tf.extractall(staging)
+        os.unlink(tar_path)
+        tree = os.path.join(staging, "go")
+        # The in-place hash refresh keeps the original CodeDirectory;
+        # foreign binaries on device are proven with a fresh ldid
+        # signature, so apply `ldid -S` too when ldid is available
+        # (it is, on a jailbroken device; silently skipped elsewhere).
+        ldid = shutil.which("ldid")
+        n = 0
+        for root, _dirs, files in os.walk(tree):
+            for name in files:
+                path = os.path.join(root, name)
+                try:
+                    with open(path, "rb") as f:
+                        data = f.read()
+                except Exception:
+                    continue
+                if len(data) < 4 or \
+                        struct.unpack("<I", data[0:4])[0] != 0xFEEDFACF:
+                    continue
+                patched = resign_adhoc(patch_macho(data))
+                if patched != data:
+                    with open(path, "wb") as f:
+                        f.write(patched)
+                    n += 1
+                    if ldid:
+                        subprocess.run([ldid, "-S", path],
+                                       capture_output=True)
+        if ldid:
+            print("iOS host: re-signed toolchain binaries with ldid -S",
+                  file=sys.stderr)
+        print(f"iOS host: retargeted {n} toolchain binary(ies)",
+              file=sys.stderr)
+        if not os.path.exists(os.path.join(tree, "bin", "go")):
+            raise ValueError("extracted tree has no bin/go")
+        if os.path.exists(cache):
+            shutil.rmtree(cache)
+        os.makedirs(cache)
+        os.rename(tree, os.path.join(cache, "go"))
+        print(f"iOS host: Go {req_str} toolchain ready at {cached_go}",
+              file=sys.stderr)
+        return cached_go
+    except Exception as e:
+        print(f"iOS host: Go toolchain provisioning failed: {e}",
+              file=sys.stderr)
+        return None
+    finally:
+        if staging and os.path.exists(staging):
+            shutil.rmtree(staging, ignore_errors=True)
+
+
 def build_from_source(src: str, go_path: str, frontend: bool, tag: str):
     """Build the darwin/arm64 binary from an AdGuardHome source tree,
     following the recipe the shipped package was built with: npm
@@ -1349,6 +1481,10 @@ def build_from_source(src: str, go_path: str, frontend: bool, tag: str):
     install_html = os.path.join(src, "build", "static", "install.html")
     if frontend or not os.path.exists(install_html):
         if not build_frontend(src):
+            return None
+    if _host_is_ios():
+        go_path = _ensure_ios_go(src, go_path)
+        if go_path is None:
             return None
     committime = ""
     try:
@@ -1369,6 +1505,12 @@ def build_from_source(src: str, go_path: str, frontend: bool, tag: str):
     gotmp = tempfile.mkdtemp(prefix="agh-gotmp-", dir=HERE)
     env = dict(os.environ, CGO_ENABLED="0", GOOS="darwin", GOARCH="arm64",
                GOTMPDIR=gotmp, TMPDIR=gotmp)
+    if _host_is_ios():
+        # Toolchain downloads are not published for ios/arm64, so the
+        # go command's auto-download ("downloading goX.Y (ios/arm64):
+        # toolchain not available") can never succeed on device.
+        # Always use the installed toolchain there.
+        env["GOTOOLCHAIN"] = "local"
     try:
         r = subprocess.run([go_path, "build", "-trimpath", "-ldflags", ldflags,
                             "-o", out_path, "."], cwd=src, env=env)
