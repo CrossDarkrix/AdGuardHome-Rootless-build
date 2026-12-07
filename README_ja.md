@@ -68,7 +68,7 @@ Mac では `build.sh` (更地 clone → `--src ADG_HOME --frontend --force`) か
 |---|---|---|
 | `--jailbreak rootless\|roothide\|rootful` | rootless | パッケージ形式 (下記) |
 | `--package-id <id>` | com.crossdarkrix.adguardhome | Package フィールドとデーモンの Label |
-| `--package-name <name>` | AdGuardHome (<形式>) | Name フィールド |
+| `--package-name <name>` | AdGuardHome (`<形式>`) | Name フィールド |
 | `--icon <png>` | 内蔵アイコン | 組み込むアイコンの PNG を指定して差し替え |
 | `--daemon-args "<args>"` | `--no-check-update -w <作業dir>` | plist の ProgramArguments に焼き込む引数 |
 | `--no-daemon-args` | — | 引数なし (バイナリのみ) の plist にする |

@@ -68,7 +68,7 @@ Built packages land in `dist/`.
 |---|---|---|
 | `--jailbreak rootless\|roothide\|rootful` | rootless | Package layout (see below) |
 | `--package-id <id>` | com.crossdarkrix.adguardhome | Package field and daemon label |
-| `--package-name <name>` | AdGuardHome (<layout>) | Name field |
+| `--package-name <name>` | AdGuardHome (`<layout>`) | Name field |
 | `--icon <png>` | built-in icon | Embed a different PNG icon |
 | `--daemon-args "<args>"` | `--no-check-update -w <workdir>` | Arguments baked into the daemon plist |
 | `--no-daemon-args` | — | Ship a binary-only daemon plist (no arguments) |
