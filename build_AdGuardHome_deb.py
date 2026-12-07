@@ -730,6 +730,21 @@ def make_plist(prefix: str, pkg_id: str, daemon_args) -> dict:
         "KeepAlive": True,
         "StandardOutPath": workdir + "/daemon.log",
         "StandardErrorPath": workdir + "/daemon.log",
+        # Go processes inflate their jetsam footprint on iOS: freed
+        # heap pages stay counted (MADV_FREE) unless the runtime is
+        # told to really release them, and on Dopamine the daemon
+        # runs in the user domain with a low per-process limit -- the
+        # result was a jetsam kill every minute or so (23 restarts,
+        # JETSAM_REASON_MEMORY_PERPROCESSLIMIT, 2026-12-08).
+        # madvdontneed makes the runtime return pages for real, and
+        # GOMEMLIMIT keeps the heap from growing into the limit.
+        "EnvironmentVariables": {
+            "GODEBUG": "madvdontneed=1",
+            "GOMEMLIMIT": "256MiB",
+        },
+        # Ask launchd for a roomier per-process limit as well
+        # (megabytes; ignored where unsupported).
+        "JetsamProperties": {"JetsamMemoryLimit": 1024},
     }
 
 def make_control(prefix: str, arch: str, pkg_id: str, pkg_name: str,
