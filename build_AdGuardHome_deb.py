@@ -988,8 +988,7 @@ def find_go(explicit: str) -> str:
     found = shutil.which("go")
     if found:
         return found
-    for cand in ("~/workspace/tools/go/bin/go", "/usr/local/go/bin/go",
-                 "/opt/homebrew/bin/go", "~/go/bin/go", "/usr/local/bin/go"):
+    for cand in ("/usr/local/go/bin/go", "/opt/homebrew/bin/go", "~/go/bin/go", "/usr/local/bin/go"):
         path = os.path.expanduser(cand)
         if os.path.exists(path):
             return path
