@@ -988,7 +988,8 @@ def find_go(explicit: str) -> str:
     found = shutil.which("go")
     if found:
         return found
-    for cand in ("/usr/local/go/bin/go", "/opt/homebrew/bin/go", "~/go/bin/go", "/usr/local/bin/go"):
+    for cand in ("~/workspace/tools/go/bin/go", "/usr/local/go/bin/go",
+                 "/opt/homebrew/bin/go", "~/go/bin/go", "/usr/local/bin/go"):
         path = os.path.expanduser(cand)
         if os.path.exists(path):
             return path
@@ -1045,6 +1046,140 @@ def ensure_patch(src: str, patch_path: str) -> bool:
         return False
     print("applied iOS patch: " + patch_path, file=sys.stderr)
     return True
+
+_SPOOF_JS = r"""
+// Injected into every node process of the frontend build on an iOS
+// host (via NODE_OPTIONS=--require). Two jobs:
+//  1. Report platform 'darwin' so npm / esbuild / rollup select the
+//     darwin-arm64 pieces (their catalogs have no 'ios' entry).
+//  2. Reroute spawns of node-shebang scripts (the node_modules/.bin
+//     shims) through this node binary. From a shell the shims run
+//     fine, but a node process spawning one on iOS gets ENOENT --
+//     the kernel's shebang step (#!/usr/bin/env node) does not
+//     resolve in that context. Spawning process.execPath with the
+//     script as its argument skips the shebang entirely.
+Object.defineProperty(process, 'platform', { value: 'darwin' });
+try { const os = require('os'); os.platform = () => 'darwin'; }
+catch (e) {}
+// Polyfills: the iOS node is 18.x, whose V8 predates the ES2023/2024
+// builtins the current frontend dependencies use (copy-webpack-plugin
+// calls Array.prototype.toSorted, for one). Fill the gaps before any
+// build code runs; every child process inherits this via NODE_OPTIONS.
+try {
+  const def = (obj, name, fn) => {
+    if (typeof obj[name] !== 'function') {
+      Object.defineProperty(obj, name,
+        { value: fn, writable: true, configurable: true });
+    }
+  };
+  def(Array.prototype, 'toSorted', function (cmp) {
+    const a = Array.from(this); a.sort(cmp); return a;
+  });
+  def(Array.prototype, 'toReversed', function () {
+    const a = Array.from(this); a.reverse(); return a;
+  });
+  def(Array.prototype, 'toSpliced', function (start, deleteCount) {
+    const a = Array.from(this);
+    if (arguments.length === 0) return a;
+    if (arguments.length === 1) { a.splice(start); return a; }
+    a.splice(start, deleteCount,
+             ...Array.prototype.slice.call(arguments, 2));
+    return a;
+  });
+  def(Array.prototype, 'with', function (index, value) {
+    const a = Array.from(this);
+    const i = index < 0 ? a.length + index : index;
+    if (i < 0 || i >= a.length) {
+      throw new RangeError('Invalid index: ' + index);
+    }
+    a[i] = value; return a;
+  });
+  def(Object, 'groupBy', function (items, cb) {
+    const out = Object.create(null);
+    let k = 0;
+    for (const item of items) {
+      const key = String(cb(item, k++));
+      if (!out[key]) out[key] = [];
+      out[key].push(item);
+    }
+    return out;
+  });
+  def(Map, 'groupBy', function (items, cb) {
+    const out = new Map();
+    let k = 0;
+    for (const item of items) {
+      const key = cb(item, k++);
+      if (!out.has(key)) out.set(key, []);
+      out.get(key).push(item);
+    }
+    return out;
+  });
+  if (typeof Promise.withResolvers !== 'function') {
+    Promise.withResolvers = function () {
+      let resolve, reject;
+      const promise = new Promise((res, rej) => {
+        resolve = res; reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+  }
+} catch (e) {}
+try {
+  const cp = require('child_process');
+  const fs = require('fs');
+  const path = require('path');
+
+  function resolveCmd(cmd, env) {
+    if (cmd.indexOf('/') !== -1) return cmd;
+    const PATH = (env && env.PATH) || process.env.PATH || '';
+    for (const dir of PATH.split(path.delimiter)) {
+      if (!dir) continue;
+      const p = path.join(dir, cmd);
+      try { fs.accessSync(p, fs.constants.X_OK); return p; }
+      catch (e) {}
+    }
+    return null;
+  }
+
+  function isNodeScript(p) {
+    try {
+      const fd = fs.openSync(p, 'r');
+      const buf = Buffer.alloc(64);
+      const n = fs.readSync(fd, buf, 0, 64, 0);
+      fs.closeSync(fd);
+      return /^#!.*\b(node|nodejs)\b/.test(buf.toString('utf8', 0, n));
+    } catch (e) { return false; }
+  }
+
+  function reroute(a) {
+    const cmd = a[0];
+    if (typeof cmd !== 'string') return a;
+    let opts = {};
+    if (Array.isArray(a[1])) {
+      if (a[2] && typeof a[2] === 'object') opts = a[2];
+    } else if (a[1] && typeof a[1] === 'object') {
+      opts = a[1];
+    }
+    if (opts.shell) return a;
+    const found = resolveCmd(cmd, opts.env);
+    if (!found || !isNodeScript(found)) return a;
+    if (Array.isArray(a[1])) {
+      return [process.execPath, [found].concat(a[1])].concat(a.slice(2));
+    }
+    return [process.execPath, [found]].concat(a.slice(1));
+  }
+
+  const origSpawn = cp.spawn;
+  cp.spawn = function () {
+    return origSpawn.apply(this, reroute(Array.from(arguments)));
+  };
+  const origExecFile = cp.execFile;
+  cp.execFile = function () {
+    return origExecFile.apply(this, reroute(Array.from(arguments)));
+  };
+} catch (e) {}
+"""
+
 
 def _node_platform() -> str:
     """What the node on PATH reports as process.platform ('' if node
@@ -1107,7 +1242,15 @@ def build_frontend(src: str) -> bool:
          script validates its binary by executing it -- before it is
          patched for iOS, that execution cannot succeed;
       3. after the install, every darwin Mach-O in node_modules is
-         retargeted to iOS with the same patcher the AGH binary gets.
+         retargeted to iOS with the same patcher the AGH binary gets;
+      4. the same injected script also reroutes spawns of the
+         node_modules/.bin shims through the node binary itself,
+         because spawning a #!/usr/bin/env node script from a node
+         process fails with ENOENT on iOS (it works from a shell);
+      5. and it polyfills the ES2023/2024 builtins the current
+         dependencies use but Node 18's V8 lacks (Array.prototype.
+         toSorted and friends, Object/Map.groupBy, Promise.
+         withResolvers).
     """
     prefix = ["npm", "--prefix", "client_v2"]
     if _node_platform() != "ios":
@@ -1118,10 +1261,7 @@ def build_frontend(src: str) -> bool:
         return True
     spoof = os.path.join(tempfile.gettempdir(), "agh-spoof-darwin.js")
     with open(spoof, "w") as f:
-        f.write("Object.defineProperty(process, 'platform', "
-                "{ value: 'darwin' });\n"
-                "try { const os = require('os'); "
-                "os.platform = () => 'darwin'; } catch (e) {}\n")
+        f.write(_SPOOF_JS)
     env = dict(os.environ)
     env["NODE_OPTIONS"] = (env.get("NODE_OPTIONS", "")
                            + " --require " + spoof).strip()
