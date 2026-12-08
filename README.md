@@ -17,13 +17,16 @@ It can package the official binary or build from source with Go.
 - Stamps version, channel, and commit time into the binary via ldflags, the same way the official build script does
 - Package layout (rootless / RootHide / rootful), package ID and name, icon, and daemon arguments are all configurable
 - Package versions are `2.<upstream tag>` (e.g. AGH v1.0.1 → 2.1.0.1)
+- Can itself run on a jailbroken iOS host: when node reports platform `ios`, the frontend build spoofs `darwin` for the toolchain, installs with `--ignore-scripts`, and retargets the native binaries in `node_modules` (esbuild, rollup, ...) to iOS automatically
+- Also on an iOS host, a missing or outdated Go toolchain is provisioned automatically: the official darwin/arm64 distribution of the version `go.mod` requires is downloaded, its binaries are retargeted to iOS, and the tree is cached in `go-tc/` next to the script
+- A missing git is handled too: on an iOS host it is installed via apt; if git is still unavailable, `--clean-build` downloads the source archive instead of cloning, and the iOS patch is applied by a built-in diff applier (tag resolution falls back to the CHANGELOG)
 
 ## Requirements
 
 - Python 3.9 or later (no extra modules)
 - For source builds: Go, Node.js / npm, git
 - Network access (upstream tag checks, release downloads, npm ci)
-- To run the builder on a jailbroken iOS device itself, use the fixed Node.js package: the original nodejs-ios launcher script passes its V8 flags to node as a single argument under zsh, so node fails to start. [nodejs-ios-fix](https://github.com/CrossDarkrix/nodejs-ios-fix/releases/tag/0.0.1)
+- To run the builder on a jailbroken iOS device itself, use the fixed Node.js package: the original nodejs-ios launcher script passes its V8 flags to node as a single argument under zsh, so node fails to start. [nodejs-ios-fix](https://github.com/CrossDarkrix/nodejs-ios-fix/releases/tag/0.0.1) — when node is missing entirely, the builder installs this package automatically if it runs as root (or via sudo), and then installs npm via apt (the package ships node only, and apt's npm needs nodejs present first).
 
 ## Usage
 
@@ -42,9 +45,13 @@ python3 build_AdGuardHome_deb.py --tarball <file> [--tag vX.Y.Z]
 
 # Move a dedicated clone to the newest tag, re-apply the patch, build from source (for cron)
 python3 build_AdGuardHome_deb.py --update-src <clone dir>
+
+# Wipe a dir, freshly clone upstream into it and build from source (the build.sh flow, built in; dir optional)
+# Without a dir, the clone goes into ./build and the package lands in ./dist
+python3 build_AdGuardHome_deb.py --clean-build [dir]
 ```
 
-On a Mac, the usual entry point is a small `build.sh` wrapper (fresh clone → `--src ADG_HOME --frontend --force`).
+`--clean-build` covers the old `build.sh` wrapper flow (fresh clone → `--src ADG_HOME --frontend --force`), so no wrapper is needed anymore.
 Built packages land in `dist/`.
 
 ## Options
@@ -55,6 +62,8 @@ Built packages land in `dist/`.
 |---|---|
 | `--src <dir>` | Build with Go from the given source tree |
 | `--update-src <dir>` | Move a dedicated clone to the newest tag, re-apply the patch, build from source |
+| `--clean-build [dir]` | Wipe the dir (default: a `build/` folder in the current directory), freshly clone the upstream repo into it and build from source (`--src <dir> --frontend --force` in one option; only an empty dir or an existing clone is wiped). The .deb lands in `dist/` in the current directory |
+| `--dist <dir>` | Write the .deb to this folder instead of the default output folder |
 | `--zip <file>` | Package an official release zip |
 | `--tarball <file>` | Package a local tar.gz |
 | `--force` | Rebuild even if the tag is already recorded |
@@ -94,5 +103,6 @@ Kept next to the script.
 
 - `last_tag.txt` — the last upstream tag that was packaged
 - `dist/` — built .deb files
+- `go-tc/` — Go toolchains provisioned automatically on iOS hosts
 - `auto-src/` — dedicated clone used by `--update-src`
 - `fetch-failures.log` — fetch failure log (cron operation)

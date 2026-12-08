@@ -17,13 +17,16 @@ AdGuard Home を脱獄 iOS 向けの .deb パッケージに組み上げる、�
 - 版・チャンネル・コミット時刻を、公式ビルドスクリプトと同じ ldflags でバイナリに刻みます
 - rootless / RootHide / rootful の3形式、パッケージ ID・名前、アイコン、デーモン引数をオプションで変更できます
 - パッケージのバージョンは `2.<上流タグ>` (例: AGH v1.0.1 → 2.1.0.1) になります
+- 脱獄 iOS 端末上でも実行可能: node がプラットフォームを `ios` と報告する場合、フロントエンドビルドはツールチェーン向けに `darwin` を詐称し、`--ignore-scripts` でインストールし、`node_modules` 内のネイティブバイナリ (esbuild、rollup 等) を自動で iOS 向けに変換します
+- iOS ホストでは、Go ツールチェーンが無い／古い場合も自動で用意します: `go.mod` が要求する版の公式 darwin/arm64 配布物をダウンロードし、バイナリを iOS 向けに変換して、スクリプト横の `go-tc/` にキャッシュします
+- git が無い場合も対応します: iOS ホストでは apt で自動インストールを試み、それでも無ければ `--clean-build` は clone の代わりにソースの zip をダウンロードして展開し、iOS パッチは内蔵の diff 適用器で当てます (タグ解決は CHANGELOG にフォールバックします)
 
 ## 動作環境
 
 - Python 3.9 以降 (追加モジュール不要)
 - ソースビルド時: Go、Node.js / npm、git
 - ネットワーク接続 (上流のタグ確認・リリース取得・npm ci 用)
-- 脱獄 iOS 端末上でビルダーを動かす場合は、修正版の Node.js パッケージを使ってください。本家の nodejs-ios は起動スクリプトが zsh で V8 フラグを1つの引数として渡してしまい、node が起動しません: [nodejs-ios-fix](https://github.com/CrossDarkrix/nodejs-ios-fix/releases/tag/0.0.1)
+- 脱獄 iOS 端末上でビルダーを動かす場合は、修正版の Node.js パッケージを使ってください。本家の nodejs-ios は起動スクリプトが zsh で V8 フラグを1つの引数として渡してしまい、node が起動しません: [nodejs-ios-fix](https://github.com/CrossDarkrix/nodejs-ios-fix/releases/tag/0.0.1)。node が入っていない場合は、root で実行 (または sudo が使える) ならビルダーがこのパッケージを自動で入れてから進みます。このパッケージは node 単体なので、npm はその後に apt で入れます (apt の npm は nodejs が先に無いと入りません)。
 
 ## 使い方
 
@@ -42,9 +45,13 @@ python3 build_AdGuardHome_deb.py --tarball <file> [--tag vX.Y.Z]
 
 # 専用クローンを最新タグへ進め、パッチを当て直してソースから組む (cron 用)
 python3 build_AdGuardHome_deb.py --update-src <clone dir>
+
+# ディレクトリを消して上流を新規 clone し、ソースから組む (build.sh の流れを内蔵。dir は省略可)
+# 省略時は今のディレクトリの build/ へ clone し、deb は dist/ に出ます
+python3 build_AdGuardHome_deb.py --clean-build [dir]
 ```
 
-Mac では `build.sh` (更地 clone → `--src ADG_HOME --frontend --force`) から叩く運用です。
+`build.sh` (更地 clone → `--src ADG_HOME --frontend --force`) の流れは `--clean-build` に内蔵されたので、ラッパーなしで同じことができます。
 組み上がった .deb は `dist/` に置かれます。
 
 ## オプション一覧
@@ -55,6 +62,8 @@ Mac では `build.sh` (更地 clone → `--src ADG_HOME --frontend --force`) か
 |---|---|
 | `--src <dir>` | 指定したソースツリーから Go ビルドして組む |
 | `--update-src <dir>` | 専用クローンを最新タグへ移動し、パッチを当て直してソースから組む |
+| `--clean-build [dir]` | ディレクトリを消して上流を新規 clone し、ソースから組む (build.sh の流れ `--src <dir> --frontend --force` を1オプション化。dir 省略時は今のディレクトリの `build/` フォルダへ clone。消すのは空ディレクトリか既存 clone のみ。deb の出力先は今のディレクトリの `dist/`) |
+| `--dist <dir>` | deb の出力先フォルダを指定する (既定の出力先より優先) |
 | `--zip <file>` | 公式リリース zip から組む |
 | `--tarball <file>` | ローカルの tar.gz から組む |
 | `--force` | 記録済みのタグでも組み直す |
@@ -94,5 +103,6 @@ Mac では `build.sh` (更地 clone → `--src ADG_HOME --frontend --force`) か
 
 - `last_tag.txt` — 最後に組んだ上流タグ
 - `dist/` — 組み上がった .deb の置き場
+- `go-tc/` — iOS ホストで自動調達した Go ツールチェーンのキャッシュ
 - `auto-src/` — `--update-src` 用の専用クローン
 - `fetch-failures.log` — 取得失敗の記録 (cron 運用時)
