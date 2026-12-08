@@ -15,7 +15,7 @@ AdGuard Home を脱獄 iOS 向けの .deb パッケージに組み上げる、�
 - 脱獄 iOS で `os.Executable()` が失敗する問題への回避パッチを内蔵し、未適用のソースツリーには自動で当てます
   - スクリプトの横に `ios-fixes.patch` を置くと、そちらが優先されます
 - 版・チャンネル・コミット時刻を、公式ビルドスクリプトと同じ ldflags でバイナリに刻みます
-- rootless / RootHide / rootful の3形式、パッケージ ID・名前、アイコン、デーモン引数をオプションで変更できます
+- rootless / RootHide / rootful の3形式、パッケージ ID・名前、アイコンをオプションで変更できます。デーモンの引数はパッケージ内の `daemon.args` ファイルにあり、端末上で編集できます
 - パッケージのバージョンは `2.<上流タグ>` (例: AGH v1.0.1 → 2.1.0.1) になります
 - 脱獄 iOS 端末上でも実行可能: node がプラットフォームを `ios` と報告する場合、フロントエンドビルドはツールチェーン向けに `darwin` を詐称し、`--ignore-scripts` でインストールし、`node_modules` 内のネイティブバイナリ (esbuild、rollup 等) を自動で iOS 向けに変換します
 - iOS ホストでは、Go ツールチェーンが無い／古い場合も自動で用意します: `go.mod` が要求する版の公式 darwin/arm64 配布物をダウンロードし、バイナリを iOS 向けに変換して、スクリプト横の `go-tc/` にキャッシュします
@@ -80,8 +80,6 @@ python3 build_AdGuardHome_deb.py --clean-build [dir]
 | `--package-id <id>` | com.crossdarkrix.adguardhome | Package フィールドとデーモンの Label |
 | `--package-name <name>` | AdGuardHome (`<形式>`) | Name フィールド |
 | `--icon <png>` | 内蔵アイコン | 組み込むアイコンの PNG を指定して差し替え |
-| `--daemon-args "<args>"` | `--no-check-update -w <作業dir>` | plist の ProgramArguments に焼き込む引数 |
-| `--no-daemon-args` | — | 引数なし (バイナリのみ) の plist にする |
 
 ### パッケージ形式
 
@@ -93,9 +91,9 @@ python3 build_AdGuardHome_deb.py --clean-build [dir]
 
 ### デーモン引数について
 
-- **iOS 16 以前 (Dopamine 等) では、引数は plist に組み込んだまま (既定) にしてください。** 作業ディレクトリの指定がないと、起動条件によっては設定の置き場が定まりません。
-- 既定の引数には自己アップデートの無効化 (`--no-check-update`) が含まれます。パッケージ管理の外で勝手に更新されないためのものです。
-- 引数なしの形は iOS 17 以降での実験用です。
+デーモンの引数は、スーパーバイザーの横に置かれる `daemon.args` (`<prefix>/opt/ADG/daemon.args`) に1行1引数で書かれています。
+スーパーバイザーが起動のたびに読み込むので、端末上でファイルを編集してデーモンを再起動すれば、パッケージを作り直さずに引数を変えられます。
+ファイルが無い／空の場合は既定値 (`--no-check-update -w <prefix>/var/mobile/agh`) が使われます。パッケージ管理の外で自己更新しないことと、起動条件に左右されない固定の作業ディレクトリのための指定です。
 
 ## 状態ファイル
 

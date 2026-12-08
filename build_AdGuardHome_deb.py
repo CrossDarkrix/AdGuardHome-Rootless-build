@@ -700,10 +700,30 @@ JAILBREAKS = {
 }
 
 def default_daemon_args(prefix: str):
-    """The daemon arguments baked into the plist unless overridden:
-    never self-update (the package manager owns updates) and a fixed
-    working directory under the mobile home."""
+    """The daemon's built-in default arguments: never self-update
+    (the package manager owns updates) and a fixed working
+    directory under the mobile home. Shipped as daemon.args and
+    also the supervisor's fallback when that file is missing or
+    empty."""
     return ["--no-check-update", "-w", prefix + "/var/mobile/agh"]
+
+
+def make_daemon_args_file(prefix: str) -> str:
+    """The daemon.args file shipped next to the supervisor: the
+    single home of the daemon's arguments. The supervisor reads it
+    at every launch, so arguments can be changed on the device
+    (edit the file, restart the daemon) without rebuilding the
+    package -- which is why the builder has no --daemon-args
+    option anymore."""
+    args = "\n".join(default_daemon_args(prefix))
+    return f"""# AdGuard Home daemon arguments, one per line.
+# Read by adguard_serv.py at every launch: edit this file and
+# restart the daemon to change them. Blank lines and lines
+# starting with # are ignored.
+# If this file is missing or empty, the supervisor falls back
+# to the defaults shown below.
+{args}
+"""
 
 def make_postinst(prefix: str, pkg_id: str) -> str:
     shebang = "#!/var/jb/bin/bash" if prefix else "#!/bin/bash"
@@ -729,7 +749,7 @@ killall -9 AdGuardHome
 echo AdGuardHome daemon stopped.
 """
 
-def make_supervisor(prefix: str, daemon_args) -> str:
+def make_supervisor(prefix: str) -> str:
     """The launchd-facing entry point shipped in the package.
 
     A Go daemon spawned directly by launchd lands in the daemon
@@ -739,25 +759,57 @@ def make_supervisor(prefix: str, daemon_args) -> str:
     Spawning it through a shell from this small supervisor escapes
     that band (verified on device: runs = 1, never exited).
 
-    The command is passed as one pre-quoted string on purpose: with
-    shell=True and a list, Python hands only the first element to
-    the shell as the command and the rest become the shell's
-    positional parameters, silently dropping the daemon's flags
-    (also verified on device)."""
-    binary = prefix + "/opt/ADG/bin/AdGuardHome"
-    cmd = shlex.join([binary] + list(daemon_args))
+    The daemon's arguments are not baked in: the supervisor reads
+    them from daemon.args next to itself at every launch, falling
+    back to the built-in defaults when the file is missing or
+    empty. The command is passed as one pre-quoted string on
+    purpose: with shell=True and a list, Python hands only the
+    first element to the shell as the command and the rest become
+    the shell's positional parameters, silently dropping the
+    daemon's flags (also verified on device)."""
     zsh = prefix + "/bin/zsh"
     return f"""#!{prefix}/usr/bin/python3
 # Launch AdGuard Home through zsh: a direct launchd spawn lands in
 # the 6 MB daemon jetsam band and is killed within a minute, while
 # the shell-mediated spawn is not (see make_supervisor in the
 # builder that generated this file).
+#
+# The daemon's arguments live in daemon.args, in this same
+# directory: one argument per line, read at every launch. Edit
+# that file and restart the daemon to change them.
 import os
+import shlex
 import signal
 import subprocess
 import sys
 
-proc = subprocess.Popen({cmd!r}, shell=True, executable={zsh!r})
+HERE = os.path.dirname(os.path.abspath(__file__))
+BINARY = os.path.join(HERE, "bin", "AdGuardHome")
+ARGS_FILE = os.path.join(HERE, "daemon.args")
+PREFIX = os.path.dirname(os.path.dirname(HERE))
+DEFAULT_ARGS = ["--no-check-update", "-w",
+                PREFIX + "/var/mobile/agh"]
+
+
+def load_args():
+    # One argument per line; blank lines and lines starting
+    # with # are ignored. A line is one argument even when it
+    # contains spaces.
+    try:
+        with open(ARGS_FILE) as f:
+            text = f.read()
+    except Exception:
+        return list(DEFAULT_ARGS)
+    args = []
+    for line in text.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            args.append(line)
+    return args if args else list(DEFAULT_ARGS)
+
+
+proc = subprocess.Popen(shlex.join([BINARY] + load_args()),
+                        shell=True, executable={zsh!r})
 
 
 def _forward(signum, frame):
@@ -773,7 +825,7 @@ sys.exit(proc.wait())
 """
 
 
-def make_plist(prefix: str, pkg_id: str, daemon_args) -> dict:
+def make_plist(prefix: str, pkg_id: str) -> dict:
     workdir = prefix + "/var/mobile/agh"
     return {
         "Label": pkg_id,
@@ -939,11 +991,10 @@ def _ar_member(name: str, data: bytes) -> bytes:
 def build_deb(binary: bytes, icon: bytes, version: str, *,
               prefix: str = "/var/jb", arch: str = "iphoneos-arm64",
               pkg_id: str = "com.crossdarkrix.adguardhome",
-              pkg_name: str = "AdGuardHome (rootless)",
-              daemon_args=("--no-check-update", "-w",
-                           "/var/jb/var/mobile/agh")) -> bytes:
-    plist = plistlib.dumps(make_plist(prefix, pkg_id, daemon_args))
-    supervisor = make_supervisor(prefix, daemon_args).encode()
+              pkg_name: str = "AdGuardHome (rootless)") -> bytes:
+    plist = plistlib.dumps(make_plist(prefix, pkg_id))
+    supervisor = make_supervisor(prefix).encode()
+    daemon_args_file = make_daemon_args_file(prefix).encode()
     control, cfmt = _tar_auto([
         ("./control", make_control(prefix, arch, pkg_id, pkg_name,
                                    version).encode(),
@@ -972,6 +1023,8 @@ def build_deb(binary: bytes, icon: bytes, version: str, *,
         (f".{prefix}/opt/ADG/bin/AdGuardHome", binary, 0o755, 501, 501, *m),
         (f".{prefix}/opt/ADG/adguard_serv.py", supervisor,
          0o755, 501, 501, *m),
+        (f".{prefix}/opt/ADG/daemon.args", daemon_args_file,
+         0o644, 501, 501, *m),
         (f".{prefix}/opt/ADG/com.crossdarkrix.adguard.png", icon,
          0o644, 501, 501, *m),
     ]
@@ -1980,13 +2033,6 @@ def main() -> int:
                     help="deb Name (default: AdGuardHome (<jailbreak>))")
     ap.add_argument("--icon",
                     help="PNG icon to embed (default: the built-in icon)")
-    ap.add_argument("--daemon-args",
-                    help="arguments baked into the daemon plist, "
-                         "space-separated. On iOS 16 and earlier keep "
-                         "arguments embedded (the default); a binary-only "
-                         "plist is mainly for experimenting on iOS 17+.")
-    ap.add_argument("--no-daemon-args", action="store_true",
-                    help="ship a binary-only daemon plist (no arguments)")
     ap.add_argument("--clean-build", dest="clean_build",
                     nargs="?", const="build", default=None,
                     metavar="DIR",
@@ -2126,17 +2172,11 @@ def main() -> int:
 
     prefix, arch = JAILBREAKS[args.jailbreak]
     pkg_name = args.package_name or f"AdGuardHome ({args.jailbreak})"
-    if args.no_daemon_args:
-        daemon_args = []
-    elif args.daemon_args is not None:
-        daemon_args = shlex.split(args.daemon_args)
-    else:
-        daemon_args = default_daemon_args(prefix)
 
     version = "2." + tag.lstrip("v")
     deb = build_deb(resign_adhoc(patch_macho(binary)), icon, version,
                     prefix=prefix, arch=arch, pkg_id=args.package_id,
-                    pkg_name=pkg_name, daemon_args=daemon_args)
+                    pkg_name=pkg_name)
 
     os.makedirs(dist_dir, exist_ok=True)
     out = os.path.join(dist_dir,

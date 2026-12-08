@@ -15,7 +15,7 @@ It can package the official binary or build from source with Go.
 - Ships with the workaround for `os.Executable()` failing on jailbroken iOS, applied automatically to source trees that do not have it yet
   - An `ios-fixes.patch` placed next to the script takes precedence over the embedded copy
 - Stamps version, channel, and commit time into the binary via ldflags, the same way the official build script does
-- Package layout (rootless / RootHide / rootful), package ID and name, icon, and daemon arguments are all configurable
+- Package layout (rootless / RootHide / rootful), package ID and name, and icon are all configurable; the daemon's arguments live in a `daemon.args` file shipped in the package and can be edited on the device
 - Package versions are `2.<upstream tag>` (e.g. AGH v1.0.1 → 2.1.0.1)
 - Can itself run on a jailbroken iOS host: when node reports platform `ios`, the frontend build spoofs `darwin` for the toolchain, installs with `--ignore-scripts`, and retargets the native binaries in `node_modules` (esbuild, rollup, ...) to iOS automatically
 - Also on an iOS host, a missing or outdated Go toolchain is provisioned automatically: the official darwin/arm64 distribution of the version `go.mod` requires is downloaded, its binaries are retargeted to iOS, and the tree is cached in `go-tc/` next to the script
@@ -80,8 +80,6 @@ Built packages land in `dist/`.
 | `--package-id <id>` | com.crossdarkrix.adguardhome | Package field and daemon label |
 | `--package-name <name>` | AdGuardHome (`<layout>`) | Name field |
 | `--icon <png>` | built-in icon | Embed a different PNG icon |
-| `--daemon-args "<args>"` | `--no-check-update -w <workdir>` | Arguments baked into the daemon plist |
-| `--no-daemon-args` | — | Ship a binary-only daemon plist (no arguments) |
 
 ### Layouts
 
@@ -93,9 +91,9 @@ Built packages land in `dist/`.
 
 ### About daemon arguments
 
-- **On iOS 16 and earlier (Dopamine etc.), keep the arguments embedded in the plist (the default).** Without an explicit working directory, where the configuration lives can become ambiguous depending on how the daemon is started.
-- The default arguments include `--no-check-update`, so the daemon never updates itself outside the package manager.
-- The binary-only form is for experimenting on iOS 17 and later.
+The daemon's arguments live in `daemon.args`, shipped next to the supervisor at `<prefix>/opt/ADG/daemon.args` — one argument per line.
+The supervisor reads it at every launch, so the arguments can be changed on the device (edit the file, restart the daemon) without rebuilding the package.
+If the file is missing or empty, the defaults apply: `--no-check-update -w <prefix>/var/mobile/agh` — never self-update outside the package manager, and a fixed working directory so the configuration location never depends on how the daemon was started.
 
 ## State files
 
