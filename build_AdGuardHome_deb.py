@@ -28,6 +28,13 @@ Usage:
                    instead of using the official release binary:
                    the route that carries the local iOS fixes.
   build_agh_deb.py --tarball <archive.tar.gz> --tag vX.Y.Z
+  build_agh_deb.py --clean-build [dir]
+                   wipe dir (default: a build/ folder in the
+                   current directory), freshly clone the upstream
+                   repo into it and build from source: the build.sh
+                   flow (--src <dir> --frontend --force) in one
+                   option. The .deb lands in dist/ in the current
+                   directory.
 
 Output (stdout):
   NO_UPDATE            latest tag already built
@@ -1056,6 +1063,110 @@ def find_go(explicit: str) -> str:
             return path
     return ""
 
+def _ensure_git() -> bool:
+    """Make sure a git command exists, installing it with apt on a
+    jailbroken iOS host when it does not (the same pattern as npm
+    and ldid). True when git is usable afterwards."""
+    if shutil.which("git"):
+        return True
+    if not _looks_like_ios_host():
+        return False
+    print("iOS host: git not found; installing it with apt",
+          file=sys.stderr)
+    if _apt_install(["git"]) == 0 and shutil.which("git"):
+        print("iOS host: git installed", file=sys.stderr)
+        return True
+    print("iOS host: git install failed", file=sys.stderr)
+    return False
+
+
+def _zip_clone(dest_abs: str) -> bool:
+    """git-less clone substitute (the twfb/GitClone approach):
+    download the repo's branch archive from GitHub and unpack it
+    into dest_abs, stripping the archive's top folder. The result
+    has no .git history, so tag resolution falls back to the
+    CHANGELOG and the commit time to the build time -- both of
+    which the builder already handles."""
+    url = f"https://github.com/{REPO}/archive/refs/heads/master.zip"
+    print(f"clean build: downloading {url}", file=sys.stderr)
+    try:
+        blob = _fetch(url, timeout=900)
+        zf = zipfile.ZipFile(io.BytesIO(blob))
+        names = zf.namelist()
+        if not names:
+            return False
+        top = names[0].split("/")[0] + "/"
+        os.makedirs(dest_abs, exist_ok=True)
+        for info in zf.infolist():
+            if not info.filename.startswith(top):
+                continue
+            rel = info.filename[len(top):]
+            if not rel or rel.startswith("../") or \
+                    os.path.isabs(rel):
+                continue
+            target = os.path.join(dest_abs, rel)
+            if info.is_dir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            parent = os.path.dirname(target)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with zf.open(info) as f_in, open(target, "wb") as f_out:
+                shutil.copyfileobj(f_in, f_out)
+            mode = (info.external_attr >> 16) & 0o777
+            if mode:
+                os.chmod(target, mode)
+        return os.path.exists(os.path.join(dest_abs, "go.mod"))
+    except Exception as e:
+        print(f"clean build: source archive download failed: {e}",
+              file=sys.stderr)
+        return False
+
+
+def fresh_clone(dest: str):
+    """Wipe dest and freshly clone the upstream repo into it: the
+    build.sh flow (rm -rf ADG_HOME && git clone ...) as a built-in
+    step. Returns "" on success, "unsafe" when dest does not look
+    like a disposable clone dir, "fetch" when the clone fails.
+    Only a missing dir, an empty dir, or a dir holding a .git is
+    wiped; anything else is refused, so a mistyped path cannot take
+    unrelated files with it. An existing dir is emptied rather than
+    removed, so dest may be the current directory itself."""
+    dest_abs = os.path.abspath(os.path.expanduser(dest))
+    if dest_abs in (os.path.abspath(os.sep),
+                     os.path.expanduser("~")):
+        return "unsafe"
+    if os.path.isdir(dest_abs):
+        entries = os.listdir(dest_abs)
+        if entries and ".git" not in entries:
+            return "unsafe"
+        for name in entries:
+            p = os.path.join(dest_abs, name)
+            if os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p)
+            else:
+                os.unlink(p)
+    elif os.path.exists(dest_abs):
+        return "unsafe"
+    else:
+        parent = os.path.dirname(dest_abs)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+    if _ensure_git():
+        print(f"clean build: cloning https://github.com/{REPO} "
+              f"into {dest_abs}", file=sys.stderr)
+        r = subprocess.run(["git", "clone",
+                            f"https://github.com/{REPO}", dest_abs],
+                           env=_proxy_env())
+        if r.returncode == 0 and os.path.isdir(
+                os.path.join(dest_abs, ".git")):
+            return ""
+        return "fetch"
+    print("clean build: no git available; downloading the source "
+          "archive instead", file=sys.stderr)
+    return "" if _zip_clone(dest_abs) else "fetch"
+
+
 def git_tag(src: str):
     """(tag, detail): the newest release tag for a source tree. Tries
     git describe first, then the CHANGELOG's newest released heading
@@ -1087,10 +1198,75 @@ def git_tag(src: str):
         pass
     return "", detail
 
+def _apply_patch_py(root: str, patch_text: str) -> bool:
+    """Minimal unified-diff applier, for git-less hosts. Handles
+    the shape the iOS patch uses: one or more files, hunks of
+    context / '-' / '+' lines. Each hunk's old block must match the
+    target file exactly -- at the stated position, or anywhere in
+    the file (uniquely) when it has drifted. Anything else fails,
+    so a patch that no longer fits fails loudly instead of
+    applying halfway."""
+    files = []
+    cur = None
+    hunk = None
+    for line in patch_text.splitlines():
+        if line.startswith("diff --git "):
+            m = re.match(r"diff --git a/(.*) b/(.*)$", line)
+            if not m:
+                return False
+            cur = (m.group(2), [])
+            files.append(cur)
+            hunk = None
+        elif line.startswith("@@ ") and cur is not None:
+            m = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@",
+                         line)
+            if not m:
+                return False
+            hunk = {"old_start": int(m.group(1)), "lines": []}
+            cur[1].append(hunk)
+        elif hunk is not None and line[:1] in (" ", "-", "+"):
+            hunk["lines"].append(line)
+        # '---' / '+++' / 'index' / '\ No newline' lines need no
+        # handling for this patch shape.
+    if not files:
+        return False
+    for rel, hunks in files:
+        path = os.path.join(root, rel)
+        try:
+            with open(path, newline="") as f:
+                text = f.read()
+        except Exception:
+            return False
+        trailing = text.endswith("\n")
+        lines = text.split("\n")
+        if trailing:
+            lines = lines[:-1]
+        offset = 0
+        for h in hunks:
+            old_block = [l[1:] for l in h["lines"] if l[0] in " -"]
+            new_block = [l[1:] for l in h["lines"] if l[0] in " +"]
+            pos = h["old_start"] - 1 + offset
+            if lines[pos:pos + len(old_block)] != old_block:
+                hits = [i for i in
+                        range(len(lines) - len(old_block) + 1)
+                        if lines[i:i + len(old_block)] == old_block]
+                if len(hits) != 1:
+                    return False
+                pos = hits[0]
+            lines[pos:pos + len(old_block)] = new_block
+            offset += len(new_block) - len(old_block)
+        out = "\n".join(lines) + ("\n" if trailing else "")
+        with open(path, "w", newline="") as f:
+            f.write(out)
+    return True
+
+
 def ensure_patch(src: str, patch_path: str) -> bool:
     """Apply the iOS fixes to a source tree that does not have them
     yet (a fresh clone never does -- the fixes live only in the patch
-    file). Trees already carrying them are left alone."""
+    file). Trees already carrying them are left alone. Uses
+    git apply when git is available; on a git-less host the patch
+    is applied by the built-in minimal applier instead."""
     try:
         home_go = open(os.path.join(src, "internal", "home", "home.go")).read()
     except Exception:
@@ -1101,7 +1277,15 @@ def ensure_patch(src: str, patch_path: str) -> bool:
         print("BUILD_ERROR: patch file not found: " + patch_path,
               file=sys.stderr)
         return False
-    if subprocess.run(["git", "apply", patch_path], cwd=src).returncode != 0:
+    if shutil.which("git") or _ensure_git():
+        ok = subprocess.run(["git", "apply", patch_path],
+                            cwd=src).returncode == 0
+    else:
+        try:
+            ok = _apply_patch_py(src, open(patch_path).read())
+        except Exception:
+            ok = False
+    if not ok:
         print("BUILD_ERROR: iOS patch does not apply to this tree",
               file=sys.stderr)
         return False
@@ -1803,6 +1987,20 @@ def main() -> int:
                          "plist is mainly for experimenting on iOS 17+.")
     ap.add_argument("--no-daemon-args", action="store_true",
                     help="ship a binary-only daemon plist (no arguments)")
+    ap.add_argument("--clean-build", dest="clean_build",
+                    nargs="?", const="build", default=None,
+                    metavar="DIR",
+                    help="wipe DIR, freshly clone the upstream repo "
+                         "into it and build from source (the "
+                         "build.sh flow: --src DIR --frontend "
+                         "--force). Without DIR, a build/ folder in "
+                         "the current directory is used; either way "
+                         "the .deb lands in a dist/ folder in the "
+                         "current directory")
+    ap.add_argument("--dist", dest="dist", metavar="DIR",
+                    help="folder the .deb is written to (default: "
+                         "dist/ next to this script; in --clean-build "
+                         "mode, dist/ in the current directory)")
     ap.add_argument("--go", dest="go_path", help="go binary (default: PATH)")
     ap.add_argument("--frontend", action="store_true",
                     help="with --src: rebuild the web UI even if present")
@@ -1811,6 +2009,33 @@ def main() -> int:
     ap.add_argument("--tarball")
     ap.add_argument("--tag")
     args = ap.parse_args()
+
+    dist_dir = DIST
+    if args.clean_build:
+        if args.update_src:
+            print("BUILD_ERROR: --clean-build cannot be combined "
+                  "with --update-src", file=sys.stderr)
+            return 3
+        wipe = fresh_clone(args.clean_build)
+        if wipe == "unsafe":
+            print("BUILD_ERROR: --clean-build refuses to wipe "
+                  f"{args.clean_build} (not an empty dir or a git "
+                  "clone)", file=sys.stderr)
+            return 3
+        if wipe == "fetch":
+            print("FETCH_FAILED")
+            return 2
+        # From here on it is exactly build.sh's invocation:
+        # --src <dir> --frontend --force.
+        args.src = args.clean_build
+        args.frontend = True
+        args.force = True
+        # Clean-build is a workspace flow: the clone sits in
+        # build/ (or DIR) and the package lands in dist/, both
+        # relative to where the user is standing.
+        dist_dir = os.path.join(os.getcwd(), "dist")
+    if args.dist:
+        dist_dir = args.dist
 
     tag = args.tag or ""
     if not tag and args.src and not args.update_src:
@@ -1913,8 +2138,9 @@ def main() -> int:
                     prefix=prefix, arch=arch, pkg_id=args.package_id,
                     pkg_name=pkg_name, daemon_args=daemon_args)
 
-    os.makedirs(DIST, exist_ok=True)
-    out = os.path.join(DIST, f"{args.package_id}_{version}_{arch}.deb")
+    os.makedirs(dist_dir, exist_ok=True)
+    out = os.path.join(dist_dir,
+                       f"{args.package_id}_{version}_{arch}.deb")
     with open(out, "wb") as f:
         f.write(deb)
     with open(STATE, "w") as f:
