@@ -1304,6 +1304,16 @@ def _root_run(cmd, env=None):
     return None
 
 
+def _apt_install(packages):
+    """Install Debian packages with apt, non-interactively, as
+    root directly or via `sudo -n`. Returns the apt exit code, or
+    None when no route to root is available."""
+    env = dict(os.environ)
+    env["DEBIAN_FRONTEND"] = "noninteractive"
+    return _root_run(["apt-get", "install", "-y"] + list(packages),
+                     env=env)
+
+
 def _ensure_ios_node() -> bool:
     """Install Node.js (and npm) when they are missing on a
     jailbroken iOS host, so a frontend build can proceed.
@@ -1376,9 +1386,7 @@ def _ensure_ios_node() -> bool:
     if shutil.which("npm") is None:
         print("iOS host: npm not found; installing it with apt "
               "(nodejs is present now, so apt can)", file=sys.stderr)
-        env = dict(os.environ)
-        env["DEBIAN_FRONTEND"] = "noninteractive"
-        rc = _root_run(["apt-get", "install", "-y", "npm"], env=env)
+        rc = _apt_install(["npm"])
         if rc is None:
             print("iOS host: installing npm needs root; run by "
                   "hand: sudo apt-get install -y npm",
@@ -1563,6 +1571,25 @@ def _required_go_version(src: str):
     return ver, "%d.%d.%d" % ver
 
 
+def _ensure_ios_ldid() -> None:
+    """Best-effort: when a fresh-from-zero iOS host has no ldid
+    yet, install it with apt -- together with libplist3, which
+    ldid needs. _ensure_ios_go gives patched toolchain binaries a
+    fresh ldid signature when ldid is available; without it they
+    get the in-place hash refresh only. Failure only warns: the
+    build continues either way."""
+    if shutil.which("ldid"):
+        return
+    print("iOS host: ldid not found; installing libplist3 + ldid "
+          "with apt", file=sys.stderr)
+    if _apt_install(["libplist3", "ldid"]) == 0 and \
+            shutil.which("ldid"):
+        print("iOS host: ldid installed", file=sys.stderr)
+    else:
+        print("iOS host: ldid unavailable; toolchain binaries get "
+              "the in-place hash refresh only", file=sys.stderr)
+
+
 def _ensure_ios_go(src: str, go_path: str):
     """On an iOS host, make sure a usable Go toolchain exists.
 
@@ -1608,8 +1635,10 @@ def _ensure_ios_go(src: str, go_path: str):
         tree = os.path.join(staging, "go")
         # The in-place hash refresh keeps the original CodeDirectory;
         # foreign binaries on device are proven with a fresh ldid
-        # signature, so apply `ldid -S` too when ldid is available
-        # (it is, on a jailbroken device; silently skipped elsewhere).
+        # signature, so apply `ldid -S` too when ldid is available.
+        # A fresh-from-zero device may not have it yet: try apt
+        # first (best-effort; the hash refresh still applies).
+        _ensure_ios_ldid()
         ldid = shutil.which("ldid")
         n = 0
         for root, _dirs, files in os.walk(tree):
@@ -1665,7 +1694,9 @@ def build_from_source(src: str, go_path: str, frontend: bool, tag: str):
     if frontend or not os.path.exists(install_html):
         if not build_frontend(src):
             return None
-    if _host_is_ios():
+    if _host_is_ios() or _looks_like_ios_host():
+        # Also covers "no Go at all": _ensure_ios_go downloads the
+        # required toolchain and patches it for iOS in that case.
         go_path = _ensure_ios_go(src, go_path)
         if go_path is None:
             return None
@@ -1820,7 +1851,7 @@ def main() -> int:
                   file=sys.stderr)
             return 3
         go_path = find_go(args.go_path)
-        if not go_path:
+        if not go_path and not _looks_like_ios_host():
             print("BUILD_ERROR: go toolchain not found", file=sys.stderr)
             return 3
         binary = build_from_source(args.update_src, go_path, True, tag)
@@ -1829,7 +1860,7 @@ def main() -> int:
             return 3
     elif args.src:
         go_path = find_go(args.go_path)
-        if not go_path:
+        if not go_path and not _looks_like_ios_host():
             print("BUILD_ERROR: go toolchain not found", file=sys.stderr)
             return 3
         patch_path = args.patch or default_patch_path()
