@@ -989,19 +989,14 @@ def _opener():
     return urllib.request.build_opener()
 
 def _proxy_env():
-    """Environment for network subprocesses (git clone/fetch): git gets
-    the 3128 -> 3130 proxy rewrite (urllib deliberately does not; see
-    _opener). Without this, git inherits the VM default :3128 proxy and
-    its fetch fails (curl 56, retried 5 times) even when the Atom/API
-    check above works.
-    On machines without these proxy vars set (e.g. the Mac) this is a
-    no-op: the environment is returned unchanged."""
-    env = dict(os.environ)
-    for key in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY",
-                "ALL_PROXY", "all_proxy"):
-        if key in env:
-            env[key] = env[key].replace("3128", "3130")
-    return env
+    """Environment for network subprocesses (git clone/fetch): use the
+    environment proxy as-is. The 3128 -> 3130 rewrite that used to live
+    here now breaks git (2026-12-08: :3130 gives "Connection reset by
+    peer" for github.com while the default :3128 works), the same
+    reversal already applied to _opener above. On machines without
+    these proxy vars set (e.g. the Mac) this is a no-op: the
+    environment is returned unchanged."""
+    return dict(os.environ)
 
 def _fetch(url: str, timeout=40) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": "agh-deb-auto"})
@@ -1285,6 +1280,122 @@ def _node_platform() -> str:
         return ""
 
 
+_NODE_FIX_API = ("https://api.github.com/repos/CrossDarkrix/"
+                 "nodejs-ios-fix/releases/tags/0.0.1")
+
+
+def _looks_like_ios_host() -> bool:
+    """Jailbroken-iOS heuristic that works without node: a darwin
+    Python with the rootless prefix present. (_host_is_ios asks node
+    itself, which is exactly what is missing in the case this is
+    for.)"""
+    return sys.platform == "darwin" and os.path.isdir("/var/jb")
+
+
+def _root_run(cmd, env=None):
+    """Run cmd with root privileges: directly when the builder
+    already runs as root, else through `sudo -n`. Returns the exit
+    code, or None when no route to root is available."""
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return subprocess.run(cmd, env=env).returncode
+    if shutil.which("sudo"):
+        return subprocess.run(["sudo", "-n"] + cmd,
+                              env=env).returncode
+    return None
+
+
+def _ensure_ios_node() -> bool:
+    """Install Node.js (and npm) when they are missing on a
+    jailbroken iOS host, so a frontend build can proceed.
+
+    Two steps, in this order:
+      1. node itself comes from the fixed package,
+         CrossDarkrix/nodejs-ios-fix -- the stock nodejs-ios
+         package cannot start under zsh (its launcher passes the
+         V8 flags as a single argument). The fixed package ships
+         node only, no npm.
+      2. npm is then installed with apt. The order matters: the
+         apt npm package only installs once nodejs is already
+         present, so apt cannot be the first step.
+    Installing needs root (see _root_run); when no route to root
+    is available, the downloaded .deb is left in place and the
+    manual commands are printed. On non-iOS hosts a missing node
+    stays a plain build error, as before."""
+    global _ios_host_cache
+    if shutil.which("node") and shutil.which("npm"):
+        return True
+    if not _looks_like_ios_host():
+        return False
+    if shutil.which("node") is None:
+        print("iOS host: node not found; fetching the fixed "
+              "Node.js package (nodejs-ios-fix)", file=sys.stderr)
+        try:
+            rel = json.loads(_fetch(_NODE_FIX_API).decode())
+        except Exception as e:
+            print("iOS host: nodejs-ios-fix release lookup "
+                  f"failed: {e}", file=sys.stderr)
+            return False
+        asset = None
+        for a in rel.get("assets", []):
+            name = a.get("name", "")
+            if name.endswith(".deb") and "arm64" in name:
+                asset = a
+                break
+        if asset is None:
+            print("iOS host: no .deb asset in the nodejs-ios-fix "
+                  "release", file=sys.stderr)
+            return False
+        print(f"iOS host: downloading {asset['name']} "
+              f"({asset.get('size', 0)} bytes)", file=sys.stderr)
+        try:
+            blob = download(asset["browser_download_url"])
+        except Exception as e:
+            print(f"iOS host: Node.js package download failed: {e}",
+                  file=sys.stderr)
+            return False
+        fd, deb_path = tempfile.mkstemp(prefix="agh-node-",
+                                        suffix=".deb")
+        with os.fdopen(fd, "wb") as f:
+            f.write(blob)
+        rc = _root_run(["dpkg", "-i", deb_path])
+        if rc is None:
+            print("iOS host: installing needs root; install the "
+                  "downloaded package by hand: "
+                  f"sudo dpkg -i {deb_path}", file=sys.stderr)
+            return False
+        if rc != 0:
+            print("iOS host: dpkg install failed; the package is "
+                  f"kept at {deb_path} -- if dpkg reports missing "
+                  "dependencies, `sudo apt-get install -f` "
+                  "resolves them", file=sys.stderr)
+            return False
+        os.unlink(deb_path)
+        _ios_host_cache = None  # node exists now; re-detect host
+        print(f"iOS host: Node.js installed ({asset['name']})",
+              file=sys.stderr)
+    if shutil.which("npm") is None:
+        print("iOS host: npm not found; installing it with apt "
+              "(nodejs is present now, so apt can)", file=sys.stderr)
+        env = dict(os.environ)
+        env["DEBIAN_FRONTEND"] = "noninteractive"
+        rc = _root_run(["apt-get", "install", "-y", "npm"], env=env)
+        if rc is None:
+            print("iOS host: installing npm needs root; run by "
+                  "hand: sudo apt-get install -y npm",
+                  file=sys.stderr)
+            return False
+        if rc != 0:
+            print("iOS host: apt install of npm failed; try "
+                  "`sudo apt-get update` first, then "
+                  "`sudo apt-get install -y npm`", file=sys.stderr)
+            return False
+    if shutil.which("node") and shutil.which("npm"):
+        return True
+    print("iOS host: node/npm still not on PATH after install",
+          file=sys.stderr)
+    return False
+
+
 def _patch_node_modules_binaries(root: str) -> int:
     """Retarget every thin arm64 Mach-O under a node_modules tree to
     iOS (same patch_macho + resign_adhoc treatment as the AGH binary
@@ -1387,7 +1498,12 @@ def build_frontend(src: str) -> bool:
          and iOS refuses the pile-up (fatal OOM, exit 133); and
       7. build-prod is executed without `npm run` (see
          _run_build_prod): npm's spawn chain dies silently on iOS.
+    When node/npm are missing entirely, an iOS host first tries to
+    install the fixed Node.js package (see _ensure_ios_node).
     """
+    if shutil.which("node") is None or shutil.which("npm") is None:
+        if not _ensure_ios_node():
+            return False
     prefix = ["npm", "--prefix", "client_v2"]
     if _node_platform() != "ios":
         for cmd in (prefix + ["--quiet", "--no-progress", "ci"],
