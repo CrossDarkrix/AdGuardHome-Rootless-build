@@ -867,7 +867,7 @@ Depiction: https://crossdarkrix.f5.si/guard.png
 Maintainer: CrossDarkrix <crossdark1111@boxfi.uk>
 Icon: file://{prefix}/opt/ADG/com.crossdarkrix.adguard.png
 Version: {version}
-Depends: python3, zsh
+Depends: python3, zsh, network-cmds
 """
 
 # ------------------------------------------------------------- mach-o patch --
