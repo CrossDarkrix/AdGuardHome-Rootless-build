@@ -15,11 +15,11 @@ required, and the package icon is embedded below as base64:
 this file is fully self-contained.
 
 Usage:
-  build_agh_deb.py              check + build if a new tag exists
-  build_agh_deb.py --force      rebuild the latest tag even if built
-  build_agh_deb.py --zip <AdGuardHome_darwin_arm64.zip> --tag vX.Y.Z
-  build_agh_deb.py --src <AdGuardHome source tree> [--go <go binary>]
-  build_agh_deb.py --update-src <clone dir> [--patch <file>]
+  build_AdGuardHome_deb.py              check + build if a new tag exists
+  build_AdGuardHome_deb.py --force      rebuild the latest tag even if built
+  build_AdGuardHome_deb.py --zip <AdGuardHome_darwin_arm64.zip> --tag vX.Y.Z
+  build_AdGuardHome_deb.py --src <AdGuardHome source tree> [--go <go binary>]
+  build_AdGuardHome_deb.py --update-src <clone dir> [--patch <file>]
                    cron mode: resolve the newest upstream tag,
                    move the clone to it, re-apply the iOS patch
                    (default: ios-fixes.patch next to this script)
@@ -27,19 +27,28 @@ Usage:
                    build the binary from a (patched) source tree
                    instead of using the official release binary:
                    the route that carries the local iOS fixes.
-  build_agh_deb.py --tarball <archive.tar.gz> --tag vX.Y.Z
-  build_agh_deb.py --clean-build [dir]
+  build_AdGuardHome_deb.py --tarball <archive.tar.gz> --tag vX.Y.Z
+  build_AdGuardHome_deb.py --clean-build [dir]
                    wipe dir (default: a build/ folder in the
                    current directory), freshly clone the upstream
                    repo into it and build from source: the build.sh
                    flow (--src <dir> --frontend --force) in one
                    option. The .deb lands in dist/ in the current
                    directory.
+  build_AdGuardHome_deb.py --jailbreak layout[,layout,...]
+                   package layout(s) for any mode: a single layout
+                   name, or a comma-separated list to assemble
+                   several layouts' .deb from the same binary in
+                   one run (rootless and roothide are identical
+                   except for the deb Architecture label; rootful
+                   differs by its path prefix). One DEB_BUILT line
+                   is printed per package.
 
 Output (stdout):
   NO_UPDATE            latest tag already built
   FETCH_FAILED         GitHub could not be reached; state untouched
-  DEB_BUILT: <path>    a new .deb was assembled (state updated)
+  DEB_BUILT: <path>    a new .deb was assembled (state updated);
+                       with several layouts, one line per package
 Exit codes: 0 ok / no update, 2 fetch failed, 3 build failed.
 """
 
@@ -2024,9 +2033,13 @@ def main() -> int:
                     help="clone dir to move to the newest tag and build")
     ap.add_argument("--patch",
                     help="iOS fixes patch (default: ios-fixes.patch here)")
-    ap.add_argument("--jailbreak", choices=sorted(JAILBREAKS),
-                    default="rootless",
-                    help="package layout (default: rootless)")
+    ap.add_argument("--jailbreak", default="rootless",
+                    metavar="LAYOUT[,LAYOUT,...]",
+                    help="package layout(s): one layout name or a "
+                         "comma-separated list of them (rootless, "
+                         "roothide, rootful); several layouts are "
+                         "assembled from the same binary in one run "
+                         "(default: rootless)")
     ap.add_argument("--package-id", default="com.crossdarkrix.adguardhome",
                     help="deb Package id / daemon label")
     ap.add_argument("--package-name",
@@ -2055,6 +2068,21 @@ def main() -> int:
     ap.add_argument("--tarball")
     ap.add_argument("--tag")
     args = ap.parse_args()
+
+    jailbreak_targets = []
+    for name in args.jailbreak.split(","):
+        name = name.strip()
+        if name not in JAILBREAKS:
+            print("BUILD_ERROR: --jailbreak layout must be one "
+                  f"of {', '.join(sorted(JAILBREAKS))}: {name!r}",
+                  file=sys.stderr)
+            return 3
+        if name not in jailbreak_targets:
+            jailbreak_targets.append(name)
+    if not jailbreak_targets:
+        print("BUILD_ERROR: --jailbreak needs at least one layout",
+              file=sys.stderr)
+        return 3
 
     dist_dir = DIST
     if args.clean_build:
@@ -2170,23 +2198,34 @@ def main() -> int:
     else:
         icon = base64.b64decode(ICON_B64)
 
-    prefix, arch = JAILBREAKS[args.jailbreak]
-    pkg_name = args.package_name or f"AdGuardHome ({args.jailbreak})"
-
     version = "2." + tag.lstrip("v")
-    deb = build_deb(resign_adhoc(patch_macho(binary)), icon, version,
-                    prefix=prefix, arch=arch, pkg_id=args.package_id,
-                    pkg_name=pkg_name)
+    patched = resign_adhoc(patch_macho(binary))
+
+    # --jailbreak may name several layouts: one binary build can
+    # emit all of their packages (rootless and roothide share the
+    # same layout and differ only in the deb Architecture label,
+    # and rootful only in its path prefix), so packaging is the
+    # only repeated step.
+    targets = jailbreak_targets
 
     os.makedirs(dist_dir, exist_ok=True)
-    out = os.path.join(dist_dir,
-                       f"{args.package_id}_{version}_{arch}.deb")
-    with open(out, "wb") as f:
-        f.write(deb)
+    outs = []
+    for jb in targets:
+        prefix, arch = JAILBREAKS[jb]
+        pkg_name = args.package_name or f"AdGuardHome ({jb})"
+        deb = build_deb(patched, icon, version,
+                        prefix=prefix, arch=arch, pkg_id=args.package_id,
+                        pkg_name=pkg_name)
+        out = os.path.join(dist_dir,
+                           f"{args.package_id}_{version}_{arch}.deb")
+        with open(out, "wb") as f:
+            f.write(deb)
+        outs.append(out)
     with open(STATE, "w") as f:
         f.write(tag)
     print(f"AGH {tag} -> package {version}")
-    print(f"DEB_BUILT: {out}")
+    for out in outs:
+        print(f"DEB_BUILT: {out}")
     return 0
 
 if __name__ == "__main__":
