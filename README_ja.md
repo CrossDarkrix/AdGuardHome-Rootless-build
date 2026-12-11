@@ -45,13 +45,9 @@ python3 build_AdGuardHome_deb.py --tarball <file> [--tag vX.Y.Z]
 
 # 専用クローンを最新タグへ進め、パッチを当て直してソースから組む (cron 用)
 python3 build_AdGuardHome_deb.py --update-src <clone dir>
-
-# ディレクトリを消して上流を新規 clone し、ソースから組む (build.sh の流れを内蔵。dir は省略可)
-# 省略時は今のディレクトリの build/ へ clone し、deb は dist/ に出ます
-python3 build_AdGuardHome_deb.py --clean-build [dir]
 ```
 
-`build.sh` (更地 clone → `--src ADG_HOME --frontend --force`) の流れは `--clean-build` に内蔵されたので、ラッパーなしで同じことができます。
+Mac では `build.sh` (更地 clone → `--src ADG_HOME --frontend --force`) から叩く運用です。
 組み上がった .deb は `dist/` に置かれます。
 
 ## オプション一覧
@@ -76,9 +72,9 @@ python3 build_AdGuardHome_deb.py --clean-build [dir]
 
 | オプション | 既定値 | 説明 |
 |---|---|---|
-| `--jailbreak rootless\|roothide\|rootful` | rootless | パッケージ形式 (下記) |
+| `--jailbreak <形式>[,<形式>...]` | rootless | パッケージ形式 (下記)。カンマ区切りで複数指定すると (例: `rootless,roothide`)、同じバイナリから複数形式の .deb を一回の実行で組み立てる |
 | `--package-id <id>` | com.crossdarkrix.adguardhome | Package フィールドとデーモンの Label |
-| `--package-name <name>` | AdGuardHome (`<形式>`) | Name フィールド |
+| `--package-name <name>` | AdGuardHome (<形式>) | Name フィールド |
 | `--icon <png>` | 内蔵アイコン | 組み込むアイコンの PNG を指定して差し替え |
 
 ### パッケージ形式
@@ -101,6 +97,20 @@ python3 build_AdGuardHome_deb.py --clean-build [dir]
 
 - `last_tag.txt` — 最後に組んだ上流タグ
 - `dist/` — 組み上がった .deb の置き場
-- `go-tc/` — iOS ホストで自動調達した Go ツールチェーンのキャッシュ
 - `auto-src/` — `--update-src` 用の専用クローン
 - `fetch-failures.log` — 取得失敗の記録 (cron 運用時)
+
+## FAQ
+
+**YouTube の広告は消えますか？**
+消えません。
+YouTube は広告も動画と同じドメインから配信するので、DNS フィルタでは区別がつきません。
+これはこの iOS パッケージ固有の制約ではなく、どのプラットフォームの AdGuard Home でも同じです。
+YouTube 対策には uYou のような tweak が別途必要です。
+
+## 将来案: 設定アプリ連携
+
+theos + PreferenceLoader で設定アプリに項目 (デーモンのオン/オフ、自動更新チェックの有無など) を足す案があります。
+ビルドには theos と iOS SDK が要るため Mac 側での作業になります。
+やる場合は、設定バンドルを同梱する `--with-settings` オプションとして足す想定です。
+デーモンの引数は編集可能な `daemon.args` ファイルに既にあるので、設定バンドルはそのファイルを書き換える形にできます。

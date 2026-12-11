@@ -51,7 +51,6 @@ python3 build_AdGuardHome_deb.py --update-src <clone dir>
 python3 build_AdGuardHome_deb.py --clean-build [dir]
 ```
 
-`--clean-build` covers the old `build.sh` wrapper flow (fresh clone → `--src ADG_HOME --frontend --force`), so no wrapper is needed anymore.
 Built packages land in `dist/`.
 
 ## Options
@@ -76,9 +75,9 @@ Built packages land in `dist/`.
 
 | Option | Default | Description |
 |---|---|---|
-| `--jailbreak rootless\|roothide\|rootful` | rootless | Package layout (see below) |
+| `--jailbreak <layout>[,<layout>...]` | rootless | Package layout(s) (see below). A comma-separated list (e.g. `rootless,roothide`) assembles several layouts' .deb from the same binary in one run |
 | `--package-id <id>` | com.crossdarkrix.adguardhome | Package field and daemon label |
-| `--package-name <name>` | AdGuardHome (`<layout>`) | Name field |
+| `--package-name <name>` | AdGuardHome (<layout>) | Name field |
 | `--icon <png>` | built-in icon | Embed a different PNG icon |
 
 ### Layouts
@@ -101,6 +100,20 @@ Kept next to the script.
 
 - `last_tag.txt` — the last upstream tag that was packaged
 - `dist/` — built .deb files
-- `go-tc/` — Go toolchains provisioned automatically on iOS hosts
 - `auto-src/` — dedicated clone used by `--update-src`
 - `fetch-failures.log` — fetch failure log (cron operation)
+
+## FAQ
+
+**Can it block YouTube ads?**
+No.
+YouTube serves ads from the same domains as the videos themselves, so DNS filtering cannot tell them apart.
+That is true for AdGuard Home on every platform, not just this iOS package.
+For YouTube you still want a tweak such as uYou.
+
+## Future idea: Settings app integration
+
+A PreferenceLoader bundle built with theos could add Settings entries (daemon on/off, update checks, and so on).
+That build needs theos and the iOS SDK, so it would be done on a Mac.
+If it happens, it would arrive as a `--with-settings` option that bundles the settings into the package.
+The daemon's arguments already live in the editable `daemon.args` file, which such a bundle could simply rewrite.
